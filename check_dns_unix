@@ -23,6 +23,8 @@
 #  2024/01/13   njeffrey    Add error checks for  $min_nameservers and $max_nameservers parameters
 #  2026/09/18   njeffrey    Add ping latency and packet loss checks for each DNS name server
 #  2026/09/18   njeffrey    Differentiate general DNS service failure from specific A/PTR query failure
+#  2026/10/25   njeffrey    Add detection for secondary IPv4 addresses on Linux (ie keepalived floating IP addresses)
+#  2026/12/12   njeffrey    Add support for Ubuntu 26.04, no longer accepts DNS suffix from DHCP by default, refer to troubleshooting section
 
 
 
@@ -70,28 +72,40 @@
 #   If you have trouble with this nagios check, here are a few hints.
 #   - confirm SSH key pairs are in place if using the check_by_ssh method
 # 
-# On Ubuntu 18.x, /bin/sh is symblinked to /bin/dash instead of the more common /bin/bash used by CentOS
+# On Ubuntu 18.x, /bin/sh is symlinked to /bin/dash instead of the more common /bin/bash used by CentOS
 # Unfortunately, /bin/dash does not like the == format in a statement like  if [ "$blah" == "somevalue"]; then
 # Instead, /bin/dash insists on this format:                                if [ "$blah"  = "somevalue"]; then
+# We cannot switch to bash because this script runs on AIX, which does not include bash by default.
 # So, be sure to use only a single in your string comparison statements, or you will get this error:
 # ./check_dns_unix: 161: [: somevalue: unexpected operator
-
-
-
-
 #
-#
+# Ubuntu 26.04 and later changes systemd-networkd to ignore DHCP-provided DNS search domains by default, unless
+# explicitly instructed to accept them.  
+# In other words, this script may not be able to detect the DNS suffix on a default install of Ubuntu 26.04 or later.  
+# To force systemd-network to accep the DHCP-provided DNS search domain, edit the /etc/netplan/SomeFilename.yaml as follows:
+# network:
+#   version: 2
+#   ethernets:
+#     eth0:                  <--- replace with your interface name
+#       dhcp4: true
+#       dhcp4-overrides:     <--- add these two lines
+#         use-domains: true  <--- add these two lines
+
+
+
+
+
 # check to see if user provided parameters for $min_nameservers $max_nameservers
 # Please note that this section must be in the main loop, not in a subroutine or function
 #
 min_nameservers=2						#default value is 2 for minimum number of name servers
 max_nameservers=3						#default value is 3 for maximum number of name servers
-if [ "$#" -eq 0 ]; then      # "Found zero command line parameter"
+if [ "$#" -eq 0 ]; then      					#Found zero command line parameter
    min_nameservers=2						#default value is 2 for minimum number of name servers
    max_nameservers=3						#default value is 3 for maximum number of name servers
 fi
 if [ "$#" -eq 1 ]; then      
-   if [ "$1" -eq "$1" ] 2>/dev/null; then   # Check if the argument is an integer
+   if [ "$1" -eq "$1" ] 2>/dev/null; then   			# Check if the argument is an integer
       min_nameservers=$1
    else
       echo "ERROR: command line parameter $1 is not an integer."
@@ -99,13 +113,13 @@ if [ "$#" -eq 1 ]; then
    fi
 fi
 if [ "$#" -eq 2 ]; then
-   if [ "$1" -eq "$1" ] 2>/dev/null; then # Check if the argument is an integer
+   if [ "$1" -eq "$1" ] 2>/dev/null; then 			# Check if the argument is an integer
       min_nameservers=$1
    else
       echo "ERROR: command line parameter $1 is not an integer."
       exit 1
    fi
-   if [ "$2" -eq "$2" ] 2>/dev/null; then # Check if the argument is an integer
+   if [ "$2" -eq "$2" ] 2>/dev/null; then 			# Check if the argument is an integer
       max_nameservers=$2
    else
       echo "ERROR: command line parameter $2 is not an integer."
@@ -361,7 +375,8 @@ get_domain_name_systemd_resolved() {
    #
    # if resolver=systemd-resolved, confirm a DNS domain name is defined
    # Sample command ouput:
-   # # systemd-resolve --status | tail -n 4
+   # # systemd-resolve --status | tail -n 4  #Ubuntu 20.04 and earlier
+   # # resolvectl status        | tail -n 4  #Ubuntu 22.04 and later
    #   DNS Servers: 8.8.8.8
    #                8.8.4.4
    #   DNS Domain: example.com
@@ -550,43 +565,93 @@ ping_name_servers() {
 
 
 
-
-
 check_ipaddr_all_zeros() {
    #
-   # Confirm IP address is not 0.0.0.0  or 127.0.1.1
+   # Confirm IP address is not 0.0.0.0 or 127.0.1.1
    # This can be caused by a bogus entry in /etc/hosts
-   #
-   echo $verbose | $grep -q yes && echo confirm IP address is not 0.0.0.0
-   #
-   # NOTE: the output of the "host" command is slightly different on AIX and Linux
-   # On Linux:
-   #    $ host myhost.example.com
-   #    myhost.example.com has address 192.168.14.19
-   #    $ /usr/bin/host host2.example.com
-   #    Host host2.example.com not found: 3(NXDOMAIN)
-   # On AIX:
-   #    $ host myhost.example.com
-   #    myhost.example.com is 192.168.14.19
-   #    $ /usr/bin/host host2.example.com
-   #    host: 0827-801 Host name host2.example.com does not exist.
    #
    echo $verbose | $grep -q yes && echo "   getting hostname with: $hostname -s"
    host_name=`$hostname -s`
-   echo $verbose | $grep -q yes && echo "   getting IP address with: $host $host_name.$domain_name"
-   x=`$host $host_name.$domain_name 2>&1`
-   echo $x | $grep -q -E "not found|does not exist" && host_ip=unknown
-   echo $x | $grep -q -E " is |has address"         && host_ip=`echo $x | $sed -e 's/ is / /g' | $sed -e 's/ has address / /g' | $awk '{print $2}' | $sed -e 's/,//g'`
+   host_ip=unknown
+
+   if [ -x "$ip" ]; then
+      #
+      # Linux: Select a primary IPv4 address matching a DNS A record.
+      # Ignore secondary addresses, including Keepalived VIPs.
+      #
+      echo $verbose | $grep -q yes && echo "   getting IP address with: $host $host_name.$domain_name"
+      host_ip=`$host "$host_name.$domain_name" 2>/dev/null | $awk '/ has address / {print $4}' | while read addr ; do
+            $ip -o -4 addr show | $awk -v addr="$addr" '$3 == "inet" && $0 !~ /[[:space:]]secondary([[:space:]]|$)/ {split($4, a, "/"); if (a[1] == addr) found=1} END {exit !found}' && echo "$addr"
+         done | $awk 'NR == 1 {print; exit}'`
+   elif [ -x "$drill" ]; then
+      #
+      # FreeBSD: Use drill to retrieve IPv4 addresses from DNS.
+      #
+      echo $verbose | $grep -q yes && echo "   getting IP address with: $drill $host_name.$domain_name A"
+      host_ip=`$drill "$host_name.$domain_name" A 2>/dev/null | $awk '$4 == "IN" && $5 == "A" {print $6; exit}'`
+   else
+      #
+      # AIX and other UNIX platforms: Use host.
+      #
+      echo $verbose | $grep -q yes && echo "   getting IP address with: $host $host_name.$domain_name"
+      host_ip=`$host "$host_name.$domain_name" 2>/dev/null | $awk '/ has address / {print $4; exit} / is / {print $3; exit}'`
+   fi
+   #
+   # Confirm a valid IP address was identified.
+   #
+   if [ -z "$host_ip" ] || [ "$host_ip" = "unknown" ]; then
+      echo "$CHECK_NAME WARN - Unable to identify a primary IPv4 address matching the DNS A records for $host_name.$domain_name."
+      exit $WARN
+   fi
    echo $verbose | $grep -q yes && echo "   hostname is $host_name , domain name is $domain_name , host_ip is $host_ip"
+   #
    if [ "$host_ip" = "0.0.0.0" ]; then
-      echo "$CHECK_NAME WARN - Found bogus IP address of 0.0.0.0 for $host_name.  Please check for bogus entries in the /etc/hosts file."
+      echo "$CHECK_NAME WARN - Found bogus IP address of 0.0.0.0 for $host_name. Please check for bogus entries in the /etc/hosts file."
       exit $WARN
    fi
    if [ "$host_ip" = "127.0.1.1" ]; then
-      echo "$CHECK_NAME WARN - Found bogus IP address of 127.0.1.1 for $host_name.  Please check for bogus entries in the /etc/hosts file."
+      echo "$CHECK_NAME WARN - Found bogus IP address of 127.0.1.1 for $host_name. Please check for bogus entries in the /etc/hosts file."
       exit $WARN
    fi
 }
+
+
+# replaced this function 20206-10-25 with newer version shown above
+#check_ipaddr_all_zeros() {
+#   #
+#   # Confirm IP address is not 0.0.0.0  or 127.0.1.1
+#   # This can be caused by a bogus entry in /etc/hosts
+#   #
+#   echo $verbose | $grep -q yes && echo confirm IP address is not 0.0.0.0
+#   #
+#   # NOTE: the output of the "host" command is slightly different on AIX and Linux
+#   # On Linux:
+#   #    $ host myhost.example.com
+#   #    myhost.example.com has address 192.168.14.19
+#   #    $ /usr/bin/host host2.example.com
+#   #    Host host2.example.com not found: 3(NXDOMAIN)
+#   # On AIX:
+#   #    $ host myhost.example.com
+#   #    myhost.example.com is 192.168.14.19
+#   #    $ /usr/bin/host host2.example.com
+#   #    host: 0827-801 Host name host2.example.com does not exist.
+#   #
+#   echo $verbose | $grep -q yes && echo "   getting hostname with: $hostname -s"
+#   host_name=`$hostname -s`
+#   echo $verbose | $grep -q yes && echo "   getting IP address with: $host $host_name.$domain_name"
+#   x=`$host $host_name.$domain_name 2>&1`
+#   echo $x | $grep -q -E "not found|does not exist" && host_ip=unknown
+#   echo $x | $grep -q -E " is |has address"         && host_ip=`echo $x | $sed -e 's/ is / /g' | $sed -e 's/ has address / /g' | $awk '{print $2}' | $sed -e 's/,//g'`
+#   echo $verbose | $grep -q yes && echo "   hostname is $host_name , domain name is $domain_name , host_ip is $host_ip"
+#   if [ "$host_ip" = "0.0.0.0" ]; then
+#      echo "$CHECK_NAME WARN - Found bogus IP address of 0.0.0.0 for $host_name.  Please check for bogus entries in the /etc/hosts file."
+#      exit $WARN
+#   fi
+#   if [ "$host_ip" = "127.0.1.1" ]; then
+#      echo "$CHECK_NAME WARN - Found bogus IP address of 127.0.1.1 for $host_name.  Please check for bogus entries in the /etc/hosts file."
+#      exit $WARN
+#   fi
+#}
 
 
 
@@ -845,24 +910,33 @@ check_reverse_resolution() {
       # Confirm that the IP address described in the PTR record is bound to a local network interface.
       #
       echo $verbose | $grep -q yes && echo "Confirming $host_ip is bound to a local network interface"
-      if [ -f "$ip" ]; then
-         dnscheck=fail
-         echo $verbose | $grep -q yes && echo "   running command:  $ip addr show | $grep -i $host_ip "
-         $ip addr show | $grep -q -i $host_ip && dnscheck=succeed && echo $verbose | $grep -q yes && echo "   command succeeded"
-         if [ "$dnscheck" = "fail" ]; then
-            echo "$CHECK_NAME WARN - PTR record for $host_ip exists, but the IP address $host_ip is not bound to any network interface on $host_name. Please fix the A and PTR records for hostname $host_name on DNS server $nameserver, or add IP address $host_ip to a network interface on $host_name"
-            exit $WARN
-         fi
-      fi
-      if [ -f "$ifconfig" ]; then
-         dnscheck=fail
+      dnscheck=fail
+      #
+      # Linux: ignore secondary IPv4 addresses (including keepalived VIPs).
+      # Sample output showing a secondary floating IP addressed
+      # $ ip -o -4 addr show
+      # 1: lo    inet 127.0.0.1/8 scope host lo <snipped>
+      # 2: ens18 inet 192.168.99.101/24 brd 192.168.14.255 scope global <snipped>
+      # 2: ens18 inet 192.168.99.100/24 scope global secondary <snipped>         <---- secondary address to be ignored
+      #
+      if [ -x "$ip" ]; then
+         echo $verbose | $grep -q yes && echo "   running command:  $ip -o -4 addr show (excluding secondary IP addresses)"
+         $ip -o -4 addr show | $awk -v addr="$host_ip" '$3 == "inet" && $0 !~ /[[:space:]]secondary([[:space:]]|$)/ {split($4, a, "/"); if (a[1] == addr) found=1} END {exit !found}' && dnscheck=succeed
+      #
+      # Other UNIX-like operating systems: retain existing ifconfig check, this elif statement could be improved for operating systems using ifconfig
+      #
+      elif [ -x "$ifconfig" ]; then
          echo $verbose | $grep -q yes && echo "   running command:  $ifconfig -a | $grep -i $host_ip "
-         $ifconfig -a | $grep -q $host_ip && dnscheck=succeed && echo $verbose | $grep -q yes && echo "   command succeeded"
-         if [ "$dnscheck" = "fail" ]; then
-            echo "$CHECK_NAME WARN - PTR record for $host_ip exists, but the IP address $host_ip is not bound to any network interface on $host_name. Please fix the A and PTR records for hostname $host_name on DNS server $nameserver, or add IP address $host_ip to a network interface on $host_name"
-            exit $WARN
-         fi
+         $ifconfig -a | $grep -q "$host_ip" && dnscheck=succeed
       fi
+      #
+      # check to see if the reverse resolution matched an IP address bound to an interface on this host
+      #
+      if [ "$dnscheck" = "fail" ]; then
+         echo "$CHECK_NAME WARN - PTR record for $host_ip exists, but the IP address $host_ip is not bound to any network interface on $host_name. Please fix the A and PTR records for hostname $host_name on DNS server $nameserver, or add IP address $host_ip to a network interface on $host_name"
+         exit $WARN
+      fi
+      echo $verbose | $grep -q yes && echo "   command succeeded"
    done
 }
 
